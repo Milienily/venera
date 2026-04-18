@@ -15,14 +15,126 @@ import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
+class _SourceListResult {
+  final String listUrl;
+  final List<dynamic> list;
+
+  const _SourceListResult(this.listUrl, this.list);
+}
+
 class ComicSourcePage extends StatelessWidget {
   const ComicSourcePage({super.key});
+
+  static const _officialSourceListMirrors = <String>[
+    "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json",
+    "https://raw.githubusercontent.com/venera-app/venera-configs/main/index.json",
+  ];
+
+  static List<String> _sourceListCandidates([String? preferredUrl]) {
+    var candidates = <String>[];
+
+    void addCandidate(String? url) {
+      if (url == null || url.isEmpty || !url.isURL) {
+        return;
+      }
+      if (!candidates.contains(url)) {
+        candidates.add(url);
+      }
+    }
+
+    addCandidate(preferredUrl);
+    addCandidate(appdata.settings['comicSourceListUrl']?.toString());
+    for (var mirror in _officialSourceListMirrors) {
+      addCandidate(mirror);
+    }
+    return candidates;
+  }
+
+  static String _buildSourceUrlByList(String listUrl, String fileName) {
+    var uri = Uri.tryParse(listUrl);
+    if (uri == null || uri.pathSegments.isEmpty) {
+      return fileName;
+    }
+    var segments = List<String>.from(uri.pathSegments);
+    segments.removeLast();
+    segments.add(fileName);
+    return uri.replace(pathSegments: segments, query: null, fragment: null).toString();
+  }
+
+  static String? _resolveSourceUrlFromListItem(
+    Map<String, dynamic> source,
+    String listUrl,
+  ) {
+    var sourceUrl = source['url']?.toString();
+    if (sourceUrl != null && sourceUrl.isURL) {
+      return sourceUrl;
+    }
+    var fileName = source['fileName'] ?? source['filename'];
+    if (fileName is! String || fileName.isEmpty) {
+      return null;
+    }
+    return _buildSourceUrlByList(listUrl, fileName);
+  }
+
+  static Future<_SourceListResult?> _fetchSourceListWithFallback([
+    String? preferredUrl,
+  ]) async {
+    for (var listUrl in _sourceListCandidates(preferredUrl)) {
+      try {
+        var res = await AppDio().get<String>(
+          listUrl,
+          options: Options(
+            responseType: ResponseType.plain,
+            headers: {"cache-time": "no"},
+          ),
+        );
+        if (res.statusCode != 200 || res.data == null) {
+          continue;
+        }
+        var list = jsonDecode(res.data!);
+        if (list is List) {
+          return _SourceListResult(listUrl, list);
+        }
+      } catch (_) {
+        // try next mirror
+      }
+    }
+    return null;
+  }
+
+  static Future<List<String>> _getUpdateCandidates(ComicSource source) async {
+    var candidates = <String>[];
+    if (source.url.isURL) {
+      candidates.add(source.url);
+    }
+    var listResult = await _fetchSourceListWithFallback();
+    if (listResult != null) {
+      for (var item in listResult.list) {
+        if (item is! Map) {
+          continue;
+        }
+        if (item['key']?.toString() != source.key) {
+          continue;
+        }
+        var sourceUrl = _resolveSourceUrlFromListItem(
+          Map<String, dynamic>.from(item),
+          listResult.listUrl,
+        );
+        if (sourceUrl != null && !candidates.contains(sourceUrl)) {
+          candidates.add(sourceUrl);
+        }
+        break;
+      }
+    }
+    return candidates;
+  }
 
   static Future<void> update(
     ComicSource source, [
     bool showLoading = true,
   ]) async {
-    if (!source.url.isURL) {
+    var updateCandidates = await _getUpdateCandidates(source);
+    if (updateCandidates.isEmpty) {
       if (showLoading) {
         App.rootContext.showMessage(message: "Invalid url config");
         return;
@@ -41,22 +153,39 @@ class ComicSourcePage extends StatelessWidget {
       );
     }
     try {
-      var res = await AppDio().get<String>(
-        source.url,
-        options: Options(
-          responseType: ResponseType.plain,
-          headers: {"cache-time": "no"},
-        ),
-      );
-      if (cancel) return;
-      controller?.close();
-      await ComicSourceParser().parse(res.data!, source.filePath);
-      await io.File(source.filePath).writeAsString(res.data!);
+      Object? lastError;
+      var updated = false;
+      for (var url in updateCandidates) {
+        try {
+          var res = await AppDio().get<String>(
+            url,
+            options: Options(
+              responseType: ResponseType.plain,
+              headers: {"cache-time": "no"},
+            ),
+          );
+          if (cancel) return;
+          if (res.statusCode != 200 || res.data == null) {
+            throw Exception("Invalid Status Code: ${res.statusCode}");
+          }
+          controller?.close();
+          await ComicSourceParser().parse(res.data!, source.filePath);
+          await io.File(source.filePath).writeAsString(res.data!);
+          updated = true;
+          break;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      if (!updated) {
+        throw lastError ?? Exception("Failed to update comic source");
+      }
       if (ComicSourceManager().availableUpdates.containsKey(source.key)) {
         ComicSourceManager().availableUpdates.remove(source.key);
       }
     } catch (e) {
       if (cancel) return;
+      controller?.close();
       if (showLoading) {
         App.rootContext.showMessage(message: e.toString());
       } else {
@@ -73,15 +202,20 @@ class ComicSourcePage extends StatelessWidget {
     if (ComicSource.all().isEmpty) {
       return 0;
     }
-    var dio = AppDio();
-    var res = await dio.get<String>(appdata.settings['comicSourceListUrl']);
-    if (res.statusCode != 200) {
+    var sourceList = await _fetchSourceListWithFallback();
+    if (sourceList == null) {
       return -1;
     }
-    var list = jsonDecode(res.data!) as List;
     var versions = <String, String>{};
-    for (var source in list) {
-      versions[source['key']] = source['version'];
+    for (var source in sourceList.list) {
+      if (source is! Map) {
+        continue;
+      }
+      var key = source['key'];
+      var version = source['version'];
+      if (key is String && version is String) {
+        versions[key] = version;
+      }
     }
     var shouldUpdate = <String>[];
     for (var source in ComicSource.all()) {
@@ -339,6 +473,7 @@ class _ComicSourceList extends StatefulWidget {
 
 class _ComicSourceListState extends State<_ComicSourceList> {
   List? json;
+  String loadedListUrl = "";
   bool changed = false;
   var controller = TextEditingController();
 
@@ -351,18 +486,21 @@ class _ComicSourceListState extends State<_ComicSourceList> {
     if (controller.text.isEmpty) {
       setState(() {
         json = [];
+        loadedListUrl = "";
       });
       return;
     }
-    var dio = AppDio();
     try {
-      var res = await dio.get<String>(controller.text);
-      if (res.statusCode != 200) {
+      var result = await ComicSourcePage._fetchSourceListWithFallback(
+        controller.text,
+      );
+      if (result == null) {
         throw "error";
       }
       if (mounted) {
         setState(() {
-          json = jsonDecode(res.data!);
+          json = result.list;
+          loadedListUrl = result.listUrl;
         });
       }
     } catch (e) {
@@ -477,21 +615,14 @@ class _ComicSourceListState extends State<_ComicSourceList> {
             : Button.filled(
                 child: Text("Add".tl),
                 onPressed: () async {
-                  var fileName = json![index]["fileName"];
-                  var url = json![index]["url"];
-                  if (url == null || !(url.toString()).isURL) {
-                    var listUrl =
-                        appdata.settings['comicSourceListUrl'] as String;
-                    if (listUrl
-                        .replaceFirst("https://", "")
-                        .replaceFirst("http://", "")
-                        .contains("/")) {
-                      url =
-                          listUrl.substring(0, listUrl.lastIndexOf("/") + 1) +
-                          fileName;
-                    } else {
-                      url = '$listUrl/$fileName';
-                    }
+                  var source = Map<String, dynamic>.from(json![index]);
+                  var url = ComicSourcePage._resolveSourceUrlFromListItem(
+                    source,
+                    loadedListUrl.isEmpty ? controller.text : loadedListUrl,
+                  );
+                  if (url == null || !url.isURL) {
+                    context.showMessage(message: "Invalid url config");
+                    return;
                   }
                   await widget.onAdd(url);
                   setState(() {});
